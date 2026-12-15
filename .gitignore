@@ -1,0 +1,10 @@
+build*/
+out/
+.vs/
+.vscode/
+data/
+*.fbin
+*.ibin
+__pycache__/
+*.pyc
+CMakeUserPresets.json
