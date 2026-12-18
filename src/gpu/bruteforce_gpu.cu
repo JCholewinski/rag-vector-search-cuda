@@ -6,195 +6,18 @@
 #include <string>
 
 #include <cub/cub.cuh>
-#include <cublas_v2.h>
-#include <cuda_runtime.h>
-#include <math_constants.h>
+
+#include "gpu/kernels.cuh"
+
+using namespace gpu;
 
 namespace {
-
-#define CUDA_CHECK(call)                                                                              \
-    do {                                                                                              \
-        cudaError_t err_ = (call);                                                                    \
-        if (err_ != cudaSuccess)                                                                      \
-            throw std::runtime_error(std::string("CUDA: ") + cudaGetErrorString(err_) + " w " #call); \
-    } while (0)
-
-#define CUBLAS_CHECK(call)                                                                       \
-    do {                                                                                         \
-        cublasStatus_t st_ = (call);                                                             \
-        if (st_ != CUBLAS_STATUS_SUCCESS)                                                        \
-            throw std::runtime_error("cuBLAS: blad " + std::to_string(static_cast<int>(st_)) + " w " #call); \
-    } while (0)
-
-constexpr int kBlock = 256;  // wątki w bloku (8 warpów)
-constexpr unsigned kFull = 0xffffffffu;
-
-__device__ __forceinline__ float warp_sum(float v) {
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(kFull, v, off);
-    return v;
-}
-
-// Iloczyn skalarny wiersza x z wektorem s (w pamięci współdzielonej), liczony przez cały warp.
-// Wynik zwraca każdy wątek warpu.
-__device__ __forceinline__ float warp_dot(const float* __restrict__ x, const float* s, int d, int lane) {
-    float acc = 0.0f;
-    if ((d & 3) == 0) {
-        const float4* x4 = reinterpret_cast<const float4*>(x);
-        const float4* s4 = reinterpret_cast<const float4*>(s);
-        for (int j = lane; j < d / 4; j += 32) {
-            float4 a = __ldg(x4 + j);
-            float4 b = s4[j];
-            acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-        }
-    } else {
-        for (int j = lane; j < d; j += 32) acc += __ldg(x + j) * s[j];
-    }
-    return warp_sum(acc);
-}
-
-// Kwadraty norm wierszy: jeden warp na wiersz.
-__global__ void row_norms_kernel(const float* __restrict__ base, int n, int d, float* __restrict__ norms) {
-    const int lane = threadIdx.x & 31;
-    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const int nwarps = (gridDim.x * blockDim.x) >> 5;
-    for (int row = warp; row < n; row += nwarps) {
-        const float* x = base + static_cast<size_t>(row) * d;
-        float acc = 0.0f;
-        for (int j = lane; j < d; j += 32) {
-            float v = x[j];
-            acc += v * v;
-        }
-        acc = warp_sum(acc);
-        if (lane == 0) norms[row] = acc;
-    }
-}
-
-// Własny kernel odległości: zapytanie raz wczytane do pamięci współdzielonej bloku,
-// każdy warp liczy iloczyn skalarny jednego wiersza bazy (odczyty float4, redukcja przez shuffle).
-__global__ void l2_dist_kernel(const float* __restrict__ base, const float* __restrict__ norms,
-                               const float* __restrict__ q, float qnorm, int n, int d, float* __restrict__ dist) {
-    extern __shared__ float4 smem4[];
-    float* sq = reinterpret_cast<float*>(smem4);
-    for (int i = threadIdx.x; i < d; i += blockDim.x) sq[i] = q[i];
-    __syncthreads();
-
-    const int lane = threadIdx.x & 31;
-    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const int nwarps = (gridDim.x * blockDim.x) >> 5;
-    for (int row = warp; row < n; row += nwarps) {
-        float s = warp_dot(base + static_cast<size_t>(row) * d, sq, d, lane);
-        if (lane == 0) dist[row] = qnorm + norms[row] - 2.0f * s;
-    }
-}
 
 // Odległości z iloczynów skalarnych policzonych przez cuBLAS.
 __global__ void dist_from_dots_kernel(const float* __restrict__ dots, const float* __restrict__ norms, float qnorm,
                                       int n, float* __restrict__ dist) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
         dist[i] = qnorm + norms[i] - 2.0f * dots[i];
-}
-
-__global__ void iota_kernel(int32_t* out, int n) {
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) out[i] = i;
-}
-
-// Porządek jak na CPU: odległość, przy remisie mniejszy indeks.
-__device__ __forceinline__ bool better(float a, int32_t ai, float b, int32_t bi) {
-    return a < b || (a == b && ai < bi);
-}
-
-// Jeden etap selekcji top-K. Warp dostaje ciągły fragment danych; każdy wątek trzyma w rejestrach
-// posortowaną listę K najlepszych ze swoich elementów, potem warp scala 32 listy w K wyników
-// (K rund: minimum po warpie przez shuffle, zwycięski wątek zdejmuje głowę swojej listy).
-// ids == nullptr oznacza, że identyfikatorem jest pozycja w tablicy.
-template <int K>
-__global__ void warp_topk_kernel(const float* __restrict__ dist, const int32_t* __restrict__ ids, int m, int nw,
-                                 float* __restrict__ out_dist, int32_t* __restrict__ out_ids) {
-    const int lane = threadIdx.x & 31;
-    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (warp >= nw) return;  // cały warp wychodzi razem
-
-    const int begin = static_cast<int>(static_cast<long long>(m) * warp / nw);
-    const int end = static_cast<int>(static_cast<long long>(m) * (warp + 1) / nw);
-
-    float bd[K];
-    int32_t bi[K];
-#pragma unroll
-    for (int j = 0; j < K; ++j) {
-        bd[j] = CUDART_INF_F;
-        bi[j] = INT_MAX;
-    }
-
-    for (int p = begin + lane; p < end; p += 32) {
-        const float v = dist[p];
-        const int32_t id = ids ? ids[p] : p;
-        if (better(v, id, bd[K - 1], bi[K - 1])) {
-            bd[K - 1] = v;
-            bi[K - 1] = id;
-#pragma unroll
-            for (int j = K - 1; j > 0; --j) {
-                if (better(bd[j], bi[j], bd[j - 1], bi[j - 1])) {
-                    float tv = bd[j]; bd[j] = bd[j - 1]; bd[j - 1] = tv;
-                    int32_t ti = bi[j]; bi[j] = bi[j - 1]; bi[j - 1] = ti;
-                }
-            }
-        }
-    }
-
-    for (int r = 0; r < K; ++r) {
-        float v = bd[0];
-        int32_t id = bi[0];
-        int src = lane;
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(kFull, v, off);
-            const int32_t oid = __shfl_xor_sync(kFull, id, off);
-            const int osrc = __shfl_xor_sync(kFull, src, off);
-            if (better(ov, oid, v, id) || (ov == v && oid == id && osrc < src)) {
-                v = ov;
-                id = oid;
-                src = osrc;
-            }
-        }
-        if (lane == 0) {
-            out_dist[warp * K + r] = v;
-            out_ids[warp * K + r] = id;
-        }
-        if (lane == src) {
-#pragma unroll
-            for (int j = 0; j < K - 1; ++j) {
-                bd[j] = bd[j + 1];
-                bi[j] = bi[j + 1];
-            }
-            bd[K - 1] = CUDART_INF_F;
-            bi[K - 1] = INT_MAX;
-        }
-    }
-}
-
-int topk_width(int k) { return k <= 8 ? 8 : (k <= 16 ? 16 : 32); }
-
-template <int K>
-void run_topk_stages(const float* dist, int n, int max_warps, float* const cand_dist[2], int32_t* const cand_ids[2],
-                     float* out_dist, int32_t* out_ids) {
-    const float* in_d = dist;
-    const int32_t* in_i = nullptr;
-    int m = n;
-    int buf = 0;
-    while (true) {
-        int nw = (m + 1023) / 1024;  // ok. 32 elementy na wątek
-        if (nw < 1) nw = 1;
-        if (nw > max_warps) nw = max_warps;
-        float* od = nw == 1 ? out_dist : cand_dist[buf];
-        int32_t* oi = nw == 1 ? out_ids : cand_ids[buf];
-        const int blocks = (nw * 32 + kBlock - 1) / kBlock;
-        warp_topk_kernel<K><<<blocks, kBlock>>>(in_d, in_i, m, nw, od, oi);
-        CUDA_CHECK(cudaGetLastError());
-        if (nw == 1) break;
-        in_d = od;
-        in_i = oi;
-        m = nw * K;
-        buf ^= 1;
-    }
 }
 
 cudaEvent_t ev(void* p) { return static_cast<cudaEvent_t>(p); }
@@ -249,7 +72,7 @@ BruteForceGPU::BruteForceGPU(const Matrix& base, int max_k) : n_(base.n), d_(bas
     CUDA_CHECK(cub::DeviceRadixSort::SortPairs(nullptr, sort_tmp_bytes_, d_dist_, d_sorted_dist_, d_iota_,
                                                d_sorted_ids_, n_));
     CUDA_CHECK(cudaMalloc(&d_sort_tmp_, sort_tmp_bytes_));
-    cand_cap_ = sms_ * 32 * 32;  // maks. liczba warpów w etapie selekcji razy K = 32
+    cand_cap_ = topk_candidate_capacity(sms_ * 32);
     for (int b = 0; b < 2; ++b) {
         CUDA_CHECK(cudaMalloc(&d_cand_dist_[b], cand_cap_ * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_cand_ids_[b], cand_cap_ * sizeof(int32_t)));
@@ -310,12 +133,7 @@ void BruteForceGPU::dist_cublas(float qnorm) {
 }
 
 void BruteForceGPU::topk_own(int k) {
-    const int max_warps = sms_ * 32;
-    switch (topk_width(k)) {
-        case 8: run_topk_stages<8>(d_dist_, n_, max_warps, d_cand_dist_, d_cand_ids_, d_out_dist_, d_out_ids_); break;
-        case 16: run_topk_stages<16>(d_dist_, n_, max_warps, d_cand_dist_, d_cand_ids_, d_out_dist_, d_out_ids_); break;
-        default: run_topk_stages<32>(d_dist_, n_, max_warps, d_cand_dist_, d_cand_ids_, d_out_dist_, d_out_ids_); break;
-    }
+    run_topk(k, d_dist_, nullptr, n_, sms_ * 32, d_cand_dist_, d_cand_ids_, d_out_dist_, d_out_ids_);
 }
 
 void BruteForceGPU::topk_sort(int /*k*/) {
