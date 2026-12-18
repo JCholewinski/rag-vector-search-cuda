@@ -2,14 +2,15 @@
 
 Projekt z Równoległych implementacji metod numerycznych: dokładne (brute-force) i przybliżone (IVF z k-średnimi) wyszukiwanie najbliższych sąsiadów, porównanie CPU i GPU.
 
-Na razie jest tu implementacja referencyjna na CPU i przygotowanie danych. Część GPU dojdzie w `src/gpu/`.
+Jest tu implementacja referencyjna na CPU, przygotowanie danych i pierwsza część GPU: brute-force (`bf_gpu`).
 
 ## Struktura
 
 ```
-apps/            programy do pomiarów (bf_cpu, ivf_cpu)
+apps/            programy do pomiarów (bf_cpu, ivf_cpu, bf_gpu)
 src/common/      wczytywanie plików, czas, recall, CSV
 src/cpu/         brute-force, k-średnie i IVF na CPU (C++17 + OpenMP)
+src/gpu/         brute-force na GPU (CUDA, cuBLAS, CUB)
 scripts/         przygotowanie danych i sprawdzanie wyników (Python)
 data/            dane i wyniki (nie trafiają do repozytorium)
 ```
@@ -93,6 +94,14 @@ Ważniejsze opcje:
 | `--nprobe 1,2,4` | liczby przeszukiwanych list (IVF) |
 
 Przy `--n` trzeba policzyć osobne ground truth z tym samym `--n`, np. `gt_100k.ibin`.
+
+Brute-force na GPU, cztery warianty (odległości własnym kernelem albo `cublasSgemv`, top-k własną selekcją albo pełnym sortowaniem):
+
+```
+build\Release\bf_gpu.exe --base data\base.fbin --queries data\queries.fbin --gt data\gt_500k.ibin --csv data\results.csv
+```
+
+Część GPU buduje się automatycznie, gdy CMake znajdzie CUDA (domyślnie dla architektury sm_75, czyli RTX 2060; inną ustawia `-DCMAKE_CUDA_ARCHITECTURES=86`).
 
 Niezależne sprawdzenie wyników w NumPy:
 
