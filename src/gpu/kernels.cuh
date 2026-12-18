@@ -25,21 +25,21 @@
             throw std::runtime_error("cuBLAS: blad " + std::to_string(static_cast<int>(st_)) + " w " #call); \
     } while (0)
 
-// Anonimowa przestrzeń nazw: każdy plik .cu dostaje własną kopię kerneli (bez konfliktu przy linkowaniu).
+// Kernele są static: każdy plik .cu dostaje własną kopię (bez konfliktu przy linkowaniu).
+// Nie używamy tu anonimowej przestrzeni nazw, bo nvcc + MSVC myli ją wtedy z tą z pliku .cu.
 namespace gpu {
-namespace {
 
-constexpr int kBlock = 256;  // wątki w bloku (8 warpów)
-constexpr unsigned kFull = 0xffffffffu;
+static constexpr int kBlock = 256;  // wątki w bloku (8 warpów)
+static constexpr unsigned kFull = 0xffffffffu;
 
-__device__ __forceinline__ float warp_sum(float v) {
+static __device__ __forceinline__ float warp_sum(float v) {
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(kFull, v, off);
     return v;
 }
 
 // Iloczyn skalarny wiersza x z wektorem s (w pamięci współdzielonej), liczony przez cały warp.
 // Wynik zwraca każdy wątek warpu.
-__device__ __forceinline__ float warp_dot(const float* __restrict__ x, const float* s, int d, int lane) {
+static __device__ __forceinline__ float warp_dot(const float* __restrict__ x, const float* s, int d, int lane) {
     float acc = 0.0f;
     if ((d & 3) == 0) {
         const float4* x4 = reinterpret_cast<const float4*>(x);
@@ -56,7 +56,7 @@ __device__ __forceinline__ float warp_dot(const float* __restrict__ x, const flo
 }
 
 // Kwadraty norm wierszy: jeden warp na wiersz.
-__global__ void row_norms_kernel(const float* __restrict__ rows, int n, int d, float* __restrict__ norms) {
+static __global__ void row_norms_kernel(const float* __restrict__ rows, int n, int d, float* __restrict__ norms) {
     const int lane = threadIdx.x & 31;
     const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int nwarps = (gridDim.x * blockDim.x) >> 5;
@@ -75,7 +75,7 @@ __global__ void row_norms_kernel(const float* __restrict__ rows, int n, int d, f
 // Odległości zapytania do wszystkich wierszy: zapytanie raz wczytane do pamięci współdzielonej bloku,
 // każdy warp liczy iloczyn skalarny jednego wiersza (odczyty float4, redukcja przez shuffle).
 // Pamięć współdzielona: d * sizeof(float).
-__global__ void l2_dist_kernel(const float* __restrict__ rows, const float* __restrict__ norms,
+static __global__ void l2_dist_kernel(const float* __restrict__ rows, const float* __restrict__ norms,
                                const float* __restrict__ q, float qnorm, int n, int d, float* __restrict__ dist) {
     extern __shared__ float4 smem4[];
     float* sq = reinterpret_cast<float*>(smem4);
@@ -91,12 +91,12 @@ __global__ void l2_dist_kernel(const float* __restrict__ rows, const float* __re
     }
 }
 
-__global__ void iota_kernel(int32_t* out, int n) {
+static __global__ void iota_kernel(int32_t* out, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) out[i] = i;
 }
 
 // Porządek jak na CPU: odległość, przy remisie mniejszy indeks.
-__device__ __forceinline__ bool better(float a, int32_t ai, float b, int32_t bi) {
+static __device__ __forceinline__ bool better(float a, int32_t ai, float b, int32_t bi) {
     return a < b || (a == b && ai < bi);
 }
 
@@ -105,7 +105,7 @@ __device__ __forceinline__ bool better(float a, int32_t ai, float b, int32_t bi)
 // (K rund: minimum po warpie przez shuffle, zwycięski wątek zdejmuje głowę swojej listy).
 // ids == nullptr oznacza, że identyfikatorem jest pozycja w tablicy. Puste miejsca: (inf, INT_MAX).
 template <int K>
-__global__ void warp_topk_kernel(const float* __restrict__ dist, const int32_t* __restrict__ ids, int m, int nw,
+static __global__ void warp_topk_kernel(const float* __restrict__ dist, const int32_t* __restrict__ ids, int m, int nw,
                                  float* __restrict__ out_dist, int32_t* __restrict__ out_ids) {
     const int lane = threadIdx.x & 31;
     const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -168,15 +168,15 @@ __global__ void warp_topk_kernel(const float* __restrict__ dist, const int32_t* 
     }
 }
 
-inline int topk_width(int k) { return k <= 8 ? 8 : (k <= 16 ? 16 : 32); }
+static inline int topk_width(int k) { return k <= 8 ? 8 : (k <= 16 ? 16 : 32); }
 
 // Bufory pośrednie selekcji: 2 x max_warps * 32 elementów.
-inline int topk_candidate_capacity(int max_warps) { return max_warps * 32; }
+static inline int topk_candidate_capacity(int max_warps) { return max_warps * 32; }
 
 // Wielostopniowa selekcja: każdy etap zmniejsza liczbę kandydatów ok. 32/K razy, aż zostanie jeden warp.
 // Wynik (K najlepszych, posortowanych) trafia do out_dist/out_ids.
 template <int K>
-void run_topk_stages(const float* dist, const int32_t* ids, int m, int max_warps, float* const cand_dist[2],
+static void run_topk_stages(const float* dist, const int32_t* ids, int m, int max_warps, float* const cand_dist[2],
                      int32_t* const cand_ids[2], float* out_dist, int32_t* out_ids) {
     const float* in_d = dist;
     const int32_t* in_i = ids;
@@ -198,7 +198,7 @@ void run_topk_stages(const float* dist, const int32_t* ids, int m, int max_warps
     }
 }
 
-inline void run_topk(int k, const float* dist, const int32_t* ids, int m, int max_warps, float* const cand_dist[2],
+static inline void run_topk(int k, const float* dist, const int32_t* ids, int m, int max_warps, float* const cand_dist[2],
                      int32_t* const cand_ids[2], float* out_dist, int32_t* out_ids) {
     switch (topk_width(k)) {
         case 8: run_topk_stages<8>(dist, ids, m, max_warps, cand_dist, cand_ids, out_dist, out_ids); break;
@@ -207,12 +207,11 @@ inline void run_topk(int k, const float* dist, const int32_t* ids, int m, int ma
     }
 }
 
-inline int sm_count() {
+static inline int sm_count() {
     int dev = 0, sms = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
     return sms;
 }
 
-}  // namespace
 }  // namespace gpu
