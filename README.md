@@ -2,16 +2,17 @@
 
 Projekt z Równoległych implementacji metod numerycznych: dokładne (brute-force) i przybliżone (IVF z k-średnimi) wyszukiwanie najbliższych sąsiadów, porównanie CPU i GPU.
 
-Jest tu implementacja referencyjna na CPU, przygotowanie danych i pierwsza część GPU: brute-force (`bf_gpu`).
+Są tu obie metody w wersji na CPU i GPU, przygotowanie danych i skrypty pomiarowe. Opis kodu jest w [docs/opis_kodu.md](docs/opis_kodu.md), a wyniki dla 500 tys. wektorów w [docs/wyniki.md](docs/wyniki.md).
 
 ## Struktura
 
 ```
-apps/            programy do pomiarów (bf_cpu, ivf_cpu, bf_gpu)
+apps/            programy do pomiarów (bf_cpu, ivf_cpu, bf_gpu, ivf_gpu)
 src/common/      wczytywanie plików, czas, recall, CSV
 src/cpu/         brute-force, k-średnie i IVF na CPU (C++17 + OpenMP)
-src/gpu/         brute-force na GPU (CUDA, cuBLAS, CUB)
-scripts/         przygotowanie danych i sprawdzanie wyników (Python)
+src/gpu/         brute-force i IVF na GPU (CUDA, cuBLAS, CUB, cuRAND)
+scripts/         przygotowanie danych i sprawdzanie wyników (Python), skrypty PowerShell w scripts/windows
+docs/            opis kodu i wyniki
 data/            dane i wyniki (nie trafiają do repozytorium)
 ```
 
@@ -99,6 +100,18 @@ Brute-force na GPU, cztery warianty (odległości własnym kernelem albo `cublas
 
 ```
 build\Release\bf_gpu.exe --base data\base.fbin --queries data\queries.fbin --gt data\gt_500k.ibin --csv data\results.csv
+```
+
+IVF na GPU (te same parametry co `ivf_cpu`):
+
+```
+build\Release\ivf_gpu.exe --base data\base.fbin --queries data\queries.fbin --gt data\gt_500k.ibin --nlist 1024 --nprobe 1,2,4,8,16,32,64,128 --csv data\results.csv
+```
+
+Całe porównanie na 500 tys. wektorów (kompilacja, dane, ground truth i wszystkie cztery pomiary) uruchamia jeden skrypt:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\windows\run_500k.ps1
 ```
 
 Część GPU buduje się automatycznie, gdy CMake znajdzie CUDA (domyślnie dla architektury sm_75, czyli RTX 2060; inną ustawia `-DCMAKE_CUDA_ARCHITECTURES=86`).
