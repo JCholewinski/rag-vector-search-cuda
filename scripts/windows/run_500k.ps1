@@ -49,6 +49,8 @@ if (-not (Test-Path "$bin\ivf_gpu.exe")) {
     exit 1
 }
 
+Step "Pakiety Python" { & $py -m pip install -q -r scripts\requirements.txt }
+
 # Szybka kontrola IVF na GPU na 50 tys. (przy nprobe = nlist recall musi wyjsc 1.0)
 if (Test-Path "data\dbp50k\gt.ibin") {
     Step "ivf_gpu (dbpedia 50k)" { & "$bin\ivf_gpu.exe" --base data\dbp50k\base.fbin --queries data\dbp50k\queries.fbin --gt data\dbp50k\gt.ibin --nlist 256 --iters 20 --nprobe 1,2,4,8,16,32,64,256 }
