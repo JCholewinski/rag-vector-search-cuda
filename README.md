@@ -7,7 +7,7 @@ Są tu obie metody w wersji na CPU i GPU, przygotowanie danych i skrypty pomiaro
 ## Struktura
 
 ```
-apps/            programy do pomiarów (bf_cpu, ivf_cpu, bf_gpu, ivf_gpu)
+benchmarks/      programy do pomiarów (bf_cpu, ivf_cpu, bf_gpu, ivf_gpu)
 src/common/      wczytywanie plików, czas, recall, CSV
 src/cpu/         brute-force, k-średnie i IVF na CPU (C++17 + OpenMP)
 src/gpu/         brute-force i IVF na GPU (CUDA, cuBLAS, CUB, cuRAND)

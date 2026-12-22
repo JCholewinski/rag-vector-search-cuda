@@ -6,7 +6,7 @@ Projekt implementuje wyszukiwanie k najbliższych sąsiadów wektora zapytania w
 
 ```
 CMakeLists.txt          budowa całości; część GPU włącza się sama, gdy CMake znajdzie CUDA
-apps/                   programy do pomiarów (każdy to jeden plik z funkcją main)
+benchmarks/             programy do pomiarów (każdy to jeden plik z funkcją main)
   bf_cpu.cpp            brute-force na CPU; zapisuje też ground truth
   ivf_cpu.cpp           budowa indeksu IVF i wyszukiwanie na CPU
   bf_gpu.cpp            brute-force na GPU, cztery warianty
@@ -36,7 +36,7 @@ scripts/                Python: przygotowanie danych i niezależne sprawdzanie w
 docs/                   ta dokumentacja i wyniki
 ```
 
-Pliki nagłówkowe GPU (`bruteforce_gpu.h`, `ivf_gpu.h`) nie zawierają typów CUDA. Dzięki temu programy w `apps/` są zwykłym C++ i kompiluje je kompilator C++, a cały kod CUDA siedzi w plikach `.cu`.
+Pliki nagłówkowe GPU (`bruteforce_gpu.h`, `ivf_gpu.h`) nie zawierają typów CUDA. Dzięki temu programy w `benchmarks/` są zwykłym C++ i kompiluje je kompilator C++, a cały kod CUDA siedzi w plikach `.cu`.
 
 ## Przepływ pracy
 
